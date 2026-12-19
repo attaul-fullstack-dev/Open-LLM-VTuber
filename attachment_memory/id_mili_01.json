@@ -1,0 +1,17 @@
+[
+  {
+    "id": "0ad139d7a8f84707b5c595e44c8ea4dd",
+    "filename": "Screenshot_20261101-131301.jpg",
+    "mime_type": "image/jpeg",
+    "source": "upload",
+    "content_hash": "4a4e9d1ffe807cc1c82601194241fc0ab3ac0830347b7162ba7e339ef2ddd6f9",
+    "received_at": "2026-11-01T06:13:32+00:00",
+    "session_uid": "2026-11-01_01-58-18_708f951913ed4cfe890f538fb5c4babf",
+    "request_id": "f6579cc4-a169-494a-aa2e-471f8bed2b22",
+    "status": "processed",
+    "summary": "Tangkapan layar antarmuka aplikasi yang menampilkan status sistem dengan detail Model ID, YAML validation (Berhasil), Backend PID (43914), HTTP (200 OK), WebSocket (Connected), dan Request ElevenLabs (Belum ada). Teks di bawahnya menjelaskan langkah berikutnya untuk tes suara sungguhan menggunakan ElevenLabs.",
+    "summary_model": "gemma4:31b",
+    "created_at": "2026-11-01T06:13:33+00:00",
+    "tz": "Asia/Jakarta"
+  }
+]
