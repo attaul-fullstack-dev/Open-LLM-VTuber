@@ -18,7 +18,24 @@
             "sadness": 1,
             "surprise": 3,
             "embarrassed": 6,
-            "anger_strong": 8
+            "anger_strong": 8,
+            "laugh": 3,
+            "smile": 3,
+            "wave": 3,
+            "nod": 0,
+            "shake": 0,
+            "think": 0,
+            "shy": 6,
+            "excited": 3,
+            "pout": 2,
+            "curious": 0,
+            "gentle": 3,
+            "sleepy": 1,
+            "explain": 0,
+            "cheer": 3,
+            "confident": 3,
+            "touched": 3,
+            "bow": 0
         },
         "tapMotions": {
             "HitAreaHead": {
@@ -47,7 +64,24 @@
         "sadness": 1,
         "surprise": 3,
         "embarrassed": 6,
-        "anger_strong": 8
+        "anger_strong": 8,
+        "laugh": 3,
+        "smile": 3,
+        "wave": 3,
+        "nod": 0,
+        "shake": 0,
+        "think": 0,
+        "shy": 6,
+        "excited": 3,
+        "pout": 2,
+        "curious": 0,
+        "gentle": 3,
+        "sleepy": 1,
+        "explain": 0,
+        "cheer": 3,
+        "confident": 3,
+        "touched": 3,
+        "bow": 0
       }
   }
 ]

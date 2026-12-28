@@ -157,10 +157,15 @@ EMOTION_MOOD_MAP: Dict[str, tuple] = {
     "sadness": ("sad", 3),
     "embarrassed": ("shy", 3),
     "joy": ("happy", 2),
+    "laugh": ("happy", 2),
+    "smile": ("happy", 2),
+    "excited": ("happy", 2),
+    "wave": ("happy", 2),
+    "shy": ("shy", 3),
 }
 
 # Priority when one turn carries several labels (first hit wins).
-EMOTION_PRIORITY = ("anger_strong", "anger", "sadness", "embarrassed", "joy")
+EMOTION_PRIORITY = ("anger_strong", "anger", "sadness", "embarrassed", "shy", "laugh", "excited", "joy", "smile", "wave")
 
 # Labels that mean "no emotional charge" for decay purposes.
 NEUTRAL_EMOTION_LABELS = frozenset({"neutral", ""})

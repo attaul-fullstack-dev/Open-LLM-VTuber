@@ -34,9 +34,13 @@ EMOTION_AUDIO_TAGS = {
     "sadness": "sad",
     "disgust": "disgusted",
     "surprise": "surprised",
+    "laugh": "happy",
+    "smile": "happy",
+    "excited": "happy",
     "joy": "happy",
     "smirk": "playful",
     "embarrassed": "shy",
+    "shy": "shy",
 }
 
 
