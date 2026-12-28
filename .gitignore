@@ -86,3 +86,4 @@ private/
 mcp_servers.json
 
 .vscode/
+conf.yaml.backup*

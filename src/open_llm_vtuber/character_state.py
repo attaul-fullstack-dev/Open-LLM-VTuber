@@ -180,15 +180,70 @@ def _state_transaction(func):
     return wrapper
 
 
+def _fsync_parent_dir(filepath: str) -> None:
+    """Best-effort fsync of the parent directory after an atomic replace.
+
+    Without this the rename itself may not survive a power loss even though
+    the file contents were fsynced. Directory fsync is unavailable on some
+    platforms/filesystems, so failures here never fail the save.
+    """
+    directory = os.path.dirname(os.path.abspath(filepath))
+    try:
+        descriptor = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
 def _write_state_atomic(filepath: str, data: Dict[str, Any]) -> None:
     temporary_path = f"{filepath}.{uuid.uuid4().hex}.tmp"
     try:
         with open(temporary_path, "w", encoding="utf-8") as file:
             json.dump(data, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temporary_path, filepath)
+        _fsync_parent_dir(filepath)
     finally:
         if os.path.exists(temporary_path):
             os.remove(temporary_path)
+
+
+_STATE_LIST_FIELDS = (
+    "memories",
+    "goals",
+    "interaction_preferences",
+    "future_intentions",
+)
+
+
+def _existing_state_file_is_corrupt(filepath: str) -> bool:
+    """True when a state file exists but cannot be trusted as state.
+
+    ``load_character_state`` is fail-soft for reads (corrupt -> empty), which
+    is safe for rendering but catastrophic for a read-modify-write: the
+    empty snapshot would be saved back over the only copy of the data.
+    Writers therefore check this first and fail closed, preserving the
+    corrupt bytes for manual recovery instead of wiping them.
+    """
+    if not os.path.exists(filepath):
+        return False
+    try:
+        with open(filepath, "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except Exception:
+        return True
+    if not isinstance(data, dict):
+        return True
+    return any(
+        field in data and not isinstance(data[field], list)
+        for field in _STATE_LIST_FIELDS
+    )
 
 
 @dataclass
@@ -559,12 +614,23 @@ def load_character_state(conf_uid: str) -> CharacterState:
 
 
 def save_character_state(conf_uid: str, state: CharacterState) -> bool:
-    """Atomically persist character state; returns success."""
+    """Atomically persist character state; returns success.
+
+    Fail-closed on a corrupt existing file: the load path degrades corrupt
+    state to an empty snapshot, so saving that snapshot would permanently
+    overwrite recoverable memories. Refuse and preserve the bytes instead.
+    """
     filepath = get_character_state_path(conf_uid)
     try:
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         lock = _get_state_lock(filepath)
         with lock:
+            if _existing_state_file_is_corrupt(filepath):
+                logger.error(
+                    "Refusing to overwrite corrupt character state file; "
+                    "existing bytes preserved for recovery"
+                )
+                return False
             data = {
                 "relationship_status": state.relationship_status,
                 "relationship_updated_at": state.relationship_updated_at,
@@ -906,7 +972,9 @@ def remove_character_memory_count(
     report as a removal. (The boolean-only wrapper above maps that case to
     success for legacy callers, so receipt paths should prefer the count.)
 
-    ``exact=True`` deletes only rows whose normalized text equals the target.
+    ``exact=True`` deletes only the FIRST row whose normalized text equals
+    the target (identical normalized duplicates are separate rows the user
+    picked one of; removing every copy would delete more than was asked).
     The Memory Manager UI sends the exact stored text of the row the user
     picked, so it must use ``exact=True``: the default overlap rule
     (``target in text or text in target``) once deleted BOTH
@@ -920,10 +988,12 @@ def remove_character_memory_count(
         return load_character_state(conf_uid), 0
     state = load_character_state(conf_uid)
     remaining = []
+    exact_dropped = False
     for item in state.memories:
         norm = _normalize_memory_text(str(item.get("text", "")))
         if exact:
-            drop = bool(norm) and norm == target
+            drop = bool(norm) and norm == target and not exact_dropped
+            exact_dropped = exact_dropped or drop
         else:
             drop = bool(norm) and (target in norm or norm in target)
         if not drop:
@@ -940,6 +1010,10 @@ def remove_character_memory_count(
 @_state_transaction
 def reset_character_memory(conf_uid: str) -> Optional[CharacterState]:
     """Clear all long-term memory for a character; None on write failure."""
+    if _existing_state_file_is_corrupt(get_character_state_path(conf_uid)):
+        # A corrupt file loads as "no memories"; reporting a successful
+        # clear would be a phantom success over preserved data.
+        return None
     state = load_character_state(conf_uid)
     if not state.memories:
         return state

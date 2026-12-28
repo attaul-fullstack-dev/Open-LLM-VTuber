@@ -77,6 +77,8 @@ class _FakeElevenEngine:
         self.in_flight = 0
         self.max_in_flight = 0
         self.emotion_tags_enabled = enabled
+        # Audio tags are an ElevenLabs v3 feature; the fake models v3.
+        self.model_id = "eleven_v3_conversational"
         self.removed = []
 
     async def async_generate_audio(self, text, file_name_no_ext=None):
@@ -287,6 +289,27 @@ class ConfigTest(unittest.TestCase):
         self.assertTrue(cfg.emotion_tags_enabled)
         dumped = cfg.model_dump()
         self.assertIn("emotion_tags_enabled", dumped)
+
+
+class EmotionTagModelGateTest(unittest.TestCase):
+    """Recovery R-27: audio tags are v3-only; v4 must never receive them."""
+
+    def _engine(self, model_id, enabled=True):
+        from src.open_llm_vtuber.tts.elevenlabs_tts import TTSEngine as ElevenLabsTTSEngine
+
+        engine = object.__new__(ElevenLabsTTSEngine)
+        engine.model_id = model_id
+        engine.emotion_tags_enabled = enabled
+        return engine
+
+    def test_v3_allowed_v4_and_unknown_blocked(self):
+        from src.open_llm_vtuber.conversations.tts_manager import TTSTaskManager
+
+        allowed = TTSTaskManager._emotion_tags_allowed
+        self.assertTrue(allowed(self._engine("eleven_v3_conversational")))
+        self.assertFalse(allowed(self._engine("eleven_v4_turbo")))
+        self.assertFalse(allowed(self._engine("")))
+        self.assertFalse(allowed(self._engine("eleven_v3_conversational", enabled=False)))
 
 
 if __name__ == "__main__":

@@ -92,6 +92,19 @@ character_config:
         backoff_max_seconds: 60
         # semantic 由同一次主动对话生成请求选择方向；heuristic 保留 v2 加权选择器。
         proactive_intent_strategy: semantic
+        # Proactive V2 deterministic gate (tuned values; keep in sync with
+        # BasicMemoryAgentConfig defaults and tests/test_proactive_v2.py).
+        proactive_daily_hard_limit: 60
+        minimum_proactive_gap_seconds: 300
+        maximum_unanswered_consecutive: 3
+        backoff_multiplier: 2.0
+        max_backoff_seconds: 10800
+        quiet_hours_start_hour: 23
+        quiet_hours_end_hour: 7
+        meaningful_trigger_budget_per_hour: 3
+        idle_trigger_budget_per_hour: 15
+        idle_trigger_budget_per_day: 0
+        behavior_on_budget_exhausted: degrade_to_silent
 
       hume_ai_agent:
         api_key: ''

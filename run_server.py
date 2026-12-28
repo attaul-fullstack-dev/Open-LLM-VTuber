@@ -170,6 +170,11 @@ def run(console_log_level: str):
         host=server_config.host,
         port=server_config.port,
         log_level=console_log_level.lower(),
+        # Explicit websocket heartbeat: liveness must not depend on
+        # unpinned framework defaults. This only bounds dead-connection
+        # detection; it is not a claim that 1006 drops are fixed.
+        ws_ping_interval=20,
+        ws_ping_timeout=20,
     )
 
 

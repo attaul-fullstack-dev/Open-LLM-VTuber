@@ -47,6 +47,17 @@ from .time_provider import (
 STATUS_PENDING = "pending"
 STATUS_DONE = "done"
 STATUS_CANCELLED = "cancelled"
+STATUS_EXPIRED = "expired"
+
+# A dated plan whose moment passed stays visible briefly (it may still be
+# delivered/consumed, and "gimana ujiannya?" context is useful), then it must
+# leave pending instead of rendering as upcoming forever.
+_PLAN_EXPIRY_GRACE = timedelta(hours=24)
+
+# Fallback when no/invalid user timezone is known. Matches
+# BasicMemoryAgent._effective_user_timezone; never the server-local zone
+# (``astimezone(None)``), which silently shifts due times by the VPS offset.
+_DEFAULT_TZ = "Asia/Jakarta"
 
 KIND_REMINDER = "reminder"
 KIND_PLAN = "plan"
@@ -110,10 +121,40 @@ _SHORTHAND_RE = re.compile(
 )
 
 
+_DURATION_PREFIX = re.compile(r"\b(?:selama|for)\s*$", re.IGNORECASE)
+
+
+def _is_relative_context(text: str, match: "re.Match") -> bool:
+    """True when a quantity+unit is a future offset, not a duration.
+
+    "dalam 2 jam" / "2 jam lagi" / "in 2 hours" / "2 hours from now" are
+    offsets. A bare quantity ("tidur 2 jam", "selama 2 jam", "kerja sejam")
+    is a duration and must never become a due time.
+    """
+    before = text[: match.start()]
+    after = text[match.end() :]
+    if _DURATION_PREFIX.search(before):
+        return False
+    matched = match.group(0).lower()
+    if matched.startswith(("dalam", "in ")):
+        return True
+    if re.search(r"\b(?:dalam|in)\s+$", before, re.IGNORECASE):
+        return True
+    if re.match(r"\s+(?:lagi|kemudian|from\s+now)\b", after, re.IGNORECASE):
+        return True
+    # The regexes already swallow a trailing "lagi" when present.
+    return matched.rstrip().endswith("lagi")
+
+
 def parse_relative_delta(text: str) -> Optional[timedelta]:
-    """Parse relative time intervals in Indonesian and English."""
-    m_short = _SHORTHAND_RE.search(text)
-    if m_short:
+    """Parse relative time intervals in Indonesian and English.
+
+    Only explicit future offsets count (see :func:`_is_relative_context`);
+    durations such as "selama 2 jam" return None.
+    """
+    for m_short in _SHORTHAND_RE.finditer(text):
+        if not _is_relative_context(text, m_short):
+            continue
         s = m_short.group("short").lower().replace(" ", "")
         if s == "setengahjam":
             return timedelta(minutes=30)
@@ -127,8 +168,9 @@ def parse_relative_delta(text: str) -> Optional[timedelta]:
             return timedelta(days=1)
         if s == "seminggu":
             return timedelta(days=7)
-    m = _RELATIVE_RE.search(text)
-    if m:
+    for m in _RELATIVE_RE.finditer(text):
+        if not _is_relative_context(text, m):
+            continue
         val_str = m.group("val").lower().strip()
         unit = m.group("unit").lower().strip()
         val = (
@@ -157,7 +199,7 @@ _FUTURE_ANCHOR = re.compile(
     r"\b(?:"
     r"besok|lusa|nanti|sore\s+ini|malam\s+ini|hari\s+ini|pagi\s+ini|siang\s+ini|"
     r"minggu\s+depan|bulan\s+depan|tahun\s+depan|"
-    r"tomorrow|tonight|next\s+week|next\s+month|"
+    r"tomorrow|tonight|next\s+week|next\s+month|next\s+year|"
     r"(?:senin|selasa|rabu|kamis|jumat|sabtu|minggu)\s+depan|"
     r"next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
     r"hari\s+(?:senin|selasa|rabu|kamis|jumat|sabtu|minggu)|"
@@ -190,7 +232,7 @@ _PLAN_STRONG_MARKER = re.compile(
     r"\b(?:besok|lusa|nanti|minggu\s+depan|bulan\s+depan|tahun\s+depan|"
     r"senin|selasa|rabu|kamis|jumat|sabtu|minggu|"
     r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
-    r"tomorrow|next\s+week|next\s+month|"
+    r"tomorrow|next\s+week|next\s+month|next\s+year|"
     r"bakal|akan|rencana|berencana|planning|will\b|going\s+to|"
     r"jam\s*\d{1,2}(?:[:.]\d{2})?|pukul\s*\d{1,2}(?:[:.]\d{2})?)\b",
     re.IGNORECASE,
@@ -347,10 +389,31 @@ _TRAILING_FILLER = re.compile(
     re.IGNORECASE,
 )
 
+# A clock time needs clock context: "jam 7", "pukul 07.30", or a bare
+# "07:30". A bare number is a quantity ("beli 3 buku"), never an hour.
 _JAM = re.compile(
-    r"(?:jam|pukul)?\s*(\d{1,2})(?:[:.](\d{2}))?",
+    r"\b(?:jam|pukul)\s*(\d{1,2})(?:[:.](\d{2}))?\b"
+    r"|\b(\d{1,2})[:.](\d{2})\b",
     re.IGNORECASE,
 )
+
+
+def _clock_time(text: str) -> Optional[tuple]:
+    """Explicit clock in ``text`` as ``(hour, minute)``.
+
+    Returns None when there is no clock context. Raises ValueError when a
+    clock is present but impossible ("jam 25:99"): silently clamping to
+    23:59 would schedule a reminder the user never asked for, so callers
+    treat it as undated instead.
+    """
+    match = _JAM.search(text)
+    if not match:
+        return None
+    hour = int(match.group(1) or match.group(3))
+    minute = int(match.group(2) or match.group(4) or 0)
+    if hour > 23 or minute > 59:
+        raise ValueError(f"invalid clock time {hour}:{minute:02d}")
+    return hour, minute
 
 
 def _first_person_is_actor(text: str, verb_pattern: re.Pattern) -> bool:
@@ -406,6 +469,18 @@ def _normalize(text: Any) -> str:
     return " ".join(str(text or "").split()).strip()
 
 
+def _zone_or_default(tz: Any) -> ZoneInfo:
+    """Resolve a tz name/ZoneInfo, defaulting to Asia/Jakarta.
+
+    Invalid/None must never fall back to server-local time. Asia/Jakarta is
+    the product default (``_effective_user_timezone``), so a missing tz
+    renders/parses exactly as the rest of the prompt does.
+    """
+    if isinstance(tz, ZoneInfo):
+        return tz
+    return _resolve_tz(tz) or ZoneInfo(_DEFAULT_TZ)
+
+
 def _parse_due_at(
     text: str, moment: datetime, tz: ZoneInfo
 ) -> Optional[str]:
@@ -422,7 +497,10 @@ def _parse_due_at(
     """
     try:
         lowered = text.lower()
-        local_now = moment.astimezone(tz)
+        # Never astimezone(None) (server-local): unknown tz means the
+        # product default, consistent with _effective_user_timezone.
+        zone = _zone_or_default(tz)
+        local_now = moment.astimezone(zone)
 
         # 1. Relative delta: highest priority for explicit intervals
         delta = parse_relative_delta(text)
@@ -435,14 +513,11 @@ def _parse_due_at(
             return due_local.astimezone(timezone.utc).isoformat(timespec="seconds")
 
         def _jam_or(default_h: int = 7, default_m: int = 0) -> tuple:
-            jam = _JAM.search(text)
-            if jam:
-                try:
-                    h = max(0, min(23, int(jam.group(1))))
-                    m = max(0, min(59, int(jam.group(2) or 0)))
-                    return h, m
-                except (TypeError, ValueError):
-                    pass
+            # Raises ValueError on an impossible explicit clock; the outer
+            # handler turns that into "undated" rather than a clamped time.
+            clock = _clock_time(text)
+            if clock is not None:
+                return clock
             if "pagi" in lowered:
                 return 7, 0
             if "siang" in lowered:
@@ -452,6 +527,32 @@ def _parse_due_at(
             if "malam" in lowered or "tonight" in lowered:
                 return 19, 0
             return default_h, default_m
+
+        # 2a. "minggu depan" / "next week" means seven days from now, NOT
+        # next Sunday + 7 (the weekday loop below reads "minggu" as Sunday).
+        # "hari minggu depan" really does mean next week's Sunday, and a
+        # named other weekday ("minggu depan hari senin") belongs to the
+        # weekday logic, so both fall through.
+        if ("minggu depan" in lowered or "next week" in lowered) and not re.search(
+            r"\bhari\s+minggu\s+depan\b", lowered
+        ):
+            other_weekday = any(
+                re.search(r"\b" + name + r"\b", lowered)
+                for name in _WEEKDAYS
+                if name not in ("minggu", "sunday")
+            )
+            if not other_weekday:
+                hour, minute = _jam_or(7)
+                return _at(local_now + timedelta(days=7), hour, minute)
+
+        # 2b. "tahun depan" / "next year": same calendar date next year.
+        if "tahun depan" in lowered or "next year" in lowered:
+            hour, minute = _jam_or(7)
+            try:
+                day = local_now.replace(year=local_now.year + 1)
+            except ValueError:  # Feb 29 -> Feb 28
+                day = local_now.replace(year=local_now.year + 1, day=28)
+            return _at(day, hour, minute)
 
         # 2. Weekdays
         for name, weekday in _WEEKDAYS.items():
@@ -489,18 +590,13 @@ def _parse_due_at(
             day = local_now + timedelta(days=1)
             hour, minute = _jam_or(7)
             return _at(day, hour, minute)
-        if "minggu depan" in lowered or "next week" in lowered:
-            day = local_now + timedelta(days=7)
-            hour, minute = _jam_or(7)
-            return _at(day, hour, minute)
         if "bulan depan" in lowered or "next month" in lowered:
             day = local_now + timedelta(days=30)
             hour, minute = _jam_or(7)
             return _at(day, hour, minute)
 
-        # 4. Explicit clock today (jam / pukul)
-        jam = _JAM.search(text)
-        if jam:
+        # 4. Explicit clock today (jam / pukul / HH:MM)
+        if _clock_time(text) is not None:
             hour, minute = _jam_or(7)
             due_local = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if due_local <= local_now:
@@ -841,7 +937,12 @@ def normalize_stored_intention(item: Any) -> Optional[Dict[str, Any]]:
     if not text:
         return None
     status = _normalize(item.get("status", "")) or STATUS_PENDING
-    if status not in (STATUS_PENDING, STATUS_DONE, STATUS_CANCELLED):
+    if status not in (
+        STATUS_PENDING,
+        STATUS_DONE,
+        STATUS_CANCELLED,
+        STATUS_EXPIRED,
+    ):
         status = STATUS_PENDING
     due_at = _normalize(item.get("due_at", ""))
     created_at = _normalize(item.get("created_at", ""))
@@ -878,22 +979,68 @@ def pending_intentions(stored: Any) -> List[Dict[str, Any]]:
 
     Due-soonest absolute ``due_at`` first so the bounded prompt block always
     carries the most time-critical rows; undated rows sort last (they are
-    recallable but never urgent); ties break by oldest creation. ISO-8601
-    strings sort chronologically, so no parsing is needed for ordering.
+    recallable but never urgent); ties break by oldest creation. Ordering is
+    by parsed instant, not ISO string: rows stored with different UTC
+    offsets ("07:00+07:00" vs "01:00+00:00") do not sort chronologically as
+    text.
     """
     out = []
     for item in stored or []:
         parsed = normalize_stored_intention(item)
         if parsed is not None and parsed["status"] == STATUS_PENDING:
             out.append(parsed)
-    out.sort(
-        key=lambda row: (
-            row["due_at"] or "9999",
-            row["created_at"] or "",
+
+    def _key(row: Dict[str, Any]) -> tuple:
+        due = _parse_iso(row.get("due_at"))
+        created = _parse_iso(row.get("created_at"))
+        return (
+            due is None,
+            due or datetime.max.replace(tzinfo=timezone.utc),
+            created is None,
+            created or datetime.max.replace(tzinfo=timezone.utc),
             row["id"],
         )
-    )
+
+    out.sort(key=_key)
     return out
+
+
+def expire_due_plans(
+    stored: Any,
+    now: Optional[datetime] = None,
+    grace: timedelta = _PLAN_EXPIRY_GRACE,
+) -> tuple:
+    """Transition long-past-due pending PLANS to ``expired``. Pure.
+
+    Returns ``(new_list, changed)``. Reminders are never expired here (the
+    scheduler owns their delivery/completion), undated plans never expire,
+    and a plan inside the grace window stays pending so a due-plan trigger
+    can still consume it. Without this, a dated plan rendered as "upcoming"
+    forever.
+    """
+    moment = _now_aware(now)
+    changed = False
+    out = []
+    for item in stored or []:
+        parsed = normalize_stored_intention(item)
+        if parsed is None:
+            continue
+        due = _parse_iso(parsed.get("due_at"))
+        if (
+            parsed["status"] == STATUS_PENDING
+            and parsed.get("kind") == KIND_PLAN
+            and due is not None
+            and due + grace <= moment
+        ):
+            updated = dict(parsed)
+            updated["status"] = STATUS_EXPIRED
+            updated.pop("claimed_by", None)
+            updated.pop("claim_until", None)
+            out.append(updated)
+            changed = True
+        else:
+            out.append(parsed)
+    return (out, changed)
 
 
 def _parse_iso(value: Any) -> Optional[datetime]:
@@ -1237,6 +1384,12 @@ def add_future_intention(
         parsed = normalize_stored_intention(item)
         if parsed is not None:
             rows.append(parsed)
+    # Lifecycle sweep on the capture path (the caller persists this list):
+    # plans long past due leave pending instead of rendering upcoming
+    # forever. The new row's creation time is the sweep clock.
+    rows, _expired = expire_due_plans(
+        rows, now=_parse_iso(getattr(detected, "created_at", None))
+    )
     normalized = _normalize(detected.text).lower()
     for row in rows:
         if row["status"] == STATUS_PENDING and row["text"].lower() == normalized:
@@ -1385,12 +1538,24 @@ def build_future_intention_context(
     try:
         from .agent.context_window import estimate_tokens
 
-        zone = _resolve_tz(tz)
+        # Invalid/None tz renders in the product default zone, never
+        # server-local (astimezone(None)).
+        zone = _zone_or_default(tz)
         lines: List[str] = []
         used = 0
         for item in pending[:8]:
             kind = item.get("kind") or KIND_REMINDER
-            tag = "remind" if kind == KIND_REMINDER else "upcoming"
+            due_stamp = _parse_iso(item.get("due_at"))
+            past_due_plan = (
+                kind == KIND_PLAN
+                and due_stamp is not None
+                and due_stamp <= datetime.now(timezone.utc)
+            )
+            tag = (
+                "remind"
+                if kind == KIND_REMINDER
+                else ("past-due" if past_due_plan else "upcoming")
+            )
             stated = ""
             created_raw = item.get("created_at")
             if created_raw:
@@ -1441,6 +1606,11 @@ def build_future_intention_context(
                 )
             elif is_reminder:
                 line += " (stored reminder, not yet due)."
+            elif past_due_plan:
+                line += (
+                    " (user plan whose time has passed; not upcoming, "
+                    "for context only)."
+                )
             else:
                 line += " (upcoming user plan, for context only)."
             payload = _normalize(item.get("delivery_text", ""))
@@ -1476,6 +1646,7 @@ def build_future_intention_context(
 __all__ = [
     "STATUS_CANCELLED",
     "STATUS_DONE",
+    "STATUS_EXPIRED",
     "STATUS_PENDING",
     "KIND_PLAN",
     "KIND_REMINDER",
@@ -1492,6 +1663,7 @@ __all__ = [
     "detect_future_plan",
     "detect_reminder_request",
     "due_intentions",
+    "expire_due_plans",
     "next_due_at",
     "normalize_stored_intention",
     "pending_intentions",

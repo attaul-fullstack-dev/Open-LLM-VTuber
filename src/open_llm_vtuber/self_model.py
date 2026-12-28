@@ -16,6 +16,7 @@ budgets alike.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -77,8 +78,10 @@ SELF_USAGE_RULE = (
 # render/query time; nothing relative is ever stored.
 # ---------------------------------------------------------------------------
 
-# Deterministic activity keyword stems (Indonesian + English, substring
-# match on lowered text: "main" also matches "bermain"/"mainan").
+# Deterministic activity keyword stems (Indonesian + English). Matching is
+# word-anchored (see _memory_activity): a stem must start a word or follow
+# an Indonesian prefix, so "bermain"/"mainan"/"membaca" match while English
+# false friends ("great", "display", "already", "domain") do not.
 PREFERENCE_ACTIVITY_KEYWORDS = {
     "reading": ("baca", "read", "buku", "book", "novel", "komik", "cerita"),
     "playing": ("main", "play", "game", "gim"),
@@ -108,13 +111,46 @@ class PreferenceCandidate:
     established: bool
 
 
+# Indonesian prefixes that may precede a stem inside one word
+# (ber-main, mem-baca, di-baca, ter-tidur, ...). English stems get no
+# prefix allowance, which kills substring false positives such as
+# "eat" in "great", "play" in "display", "read" in "already",
+# "main" in "domain".
+_ID_PREFIXES = ("meng", "meny", "mem", "men", "ber", "ter", "di", "ke", "se", "me", "pe")
+_NEGATION_WORDS = frozenset(
+    {"tidak", "nggak", "gak", "bukan", "jangan", "belum", "never", "not", "no"}
+)
+_ROLEPLAY_FRAME = re.compile(r"^\s*[\*\(>]|[\*]$")
+
+
+def _stem_matches_word(word: str, stem: str) -> bool:
+    if word.startswith(stem):
+        return True
+    return any(
+        word.startswith(prefix + stem) for prefix in _ID_PREFIXES
+    )
+
+
 def _memory_activity(text: Any) -> Optional[str]:
     lowered = str(text or "").lower()
     if not lowered.strip():
         return None
+    # Roleplay-framed lines are not preference evidence (same guard as
+    # interaction_preferences): a stage direction must not become a
+    # permanent derived preference.
+    if _ROLEPLAY_FRAME.search(lowered.strip()):
+        return None
+    words = re.findall(r"[a-zà-ÿ']+", lowered)
     for activity in PREFERENCE_ELIGIBLE_ACTIVITIES:
         for stem in PREFERENCE_ACTIVITY_KEYWORDS[activity]:
-            if stem in lowered:
+            for index, word in enumerate(words):
+                if not _stem_matches_word(word, stem):
+                    continue
+                # Negation in the three words before the stem cancels
+                # this mention ("nggak mau makan", "not reading").
+                window = words[max(0, index - 3) : index]
+                if any(w in _NEGATION_WORDS for w in window):
+                    continue
                 return activity
     return None
 

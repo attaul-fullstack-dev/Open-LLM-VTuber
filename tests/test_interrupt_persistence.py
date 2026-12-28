@@ -144,8 +144,14 @@ class InterruptPersistenceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.agent_engine.interrupted_with, [])
         self.assertEqual(self._roles(), [])
 
-    async def test_interrupt_after_task_finished_still_marks(self):
-        """A finished-but-still-registered task must not skip the marker."""
+    async def test_interrupt_after_task_finished_adds_no_rows(self):
+        """R-15: a finished turn already persisted its canonical row.
+
+        An interrupt arriving after completion must not append a duplicate
+        ai row or an interruption marker, nor truncate agent memory.
+        (Supersedes the old "finished task still marks" contract, which
+        duplicated rows for turns that were never cut short.)
+        """
         self._seed_history()
 
         async def already_done():
@@ -158,11 +164,103 @@ class InterruptPersistenceTest(unittest.IsolatedAsyncioTestCase):
             client_uid="client-1",
             current_conversation_tasks={"client-1": task},
             context=ctx,
-            heard_response="",
+            heard_response="jawaban lengkap yang sudah selesai",
         )
-        self.assertEqual(ctx.agent_engine.interrupted_with, [""])
-        self.assertIn(("system", "[Interrupted by user]"), self._roles())
-        self.assertNotIn("ai", [r for r, _ in self._roles()])
+        self.assertEqual(ctx.agent_engine.interrupted_with, [])
+        self.assertEqual(self._roles(), [])
+
+    async def test_interrupt_does_not_duplicate_provisional_row(self):
+        """The turn persisted its heard prefix under msg_id before send;
+        the interrupt must keep exactly that one ai row plus the marker."""
+        self._seed_history()
+        from src.open_llm_vtuber.chat_history_manager import store_message
+
+        store_message(
+            conf_uid="xchar",
+            history_uid="sess-1",
+            role="ai",
+            content="aku lagi ngomong",
+            name="Mili",
+            avatar="mao_pro",
+            msg_id="msg-turn-1",
+        )
+
+        async def forever():
+            await asyncio.sleep(3600)
+
+        task = asyncio.create_task(forever())
+        task._olv_msg_id = "msg-turn-1"
+        ctx = make_context()
+        await handle_individual_interrupt(
+            client_uid="client-1",
+            current_conversation_tasks={"client-1": task},
+            context=ctx,
+            heard_response="aku lagi ngomong",
+        )
+        self.assertTrue(task.cancelled())
+        self.assertEqual(
+            self._roles(),
+            [("ai", "aku lagi ngomong"), ("system", "[Interrupted by user]")],
+        )
+
+    async def test_interrupt_awaits_cancellation_before_bookkeeping(self):
+        """The turn's abort path writes its provisional row while unwinding;
+        the interrupt must wait for it, then dedupe against that row."""
+        self._seed_history()
+        from src.open_llm_vtuber.chat_history_manager import store_message
+
+        async def turn():
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                store_message(
+                    conf_uid="xchar",
+                    history_uid="sess-1",
+                    role="ai",
+                    content="prefix yang terdengar",
+                    name="Mili",
+                    avatar="mao_pro",
+                    msg_id="msg-turn-2",
+                )
+                raise
+
+        task = asyncio.create_task(turn())
+        task._olv_msg_id = "msg-turn-2"
+        await asyncio.sleep(0)
+        ctx = make_context()
+        await handle_individual_interrupt(
+            client_uid="client-1",
+            current_conversation_tasks={"client-1": task},
+            context=ctx,
+            heard_response="prefix yang terdengar",
+        )
+        self.assertEqual(
+            self._roles(),
+            [
+                ("ai", "prefix yang terdengar"),
+                ("system", "[Interrupted by user]"),
+            ],
+        )
+
+    async def test_heard_without_provisional_row_stored_under_msg_id(self):
+        self._seed_history()
+
+        async def forever():
+            await asyncio.sleep(3600)
+
+        task = asyncio.create_task(forever())
+        task._olv_msg_id = "msg-turn-3"
+        ctx = make_context()
+        await handle_individual_interrupt(
+            client_uid="client-1",
+            current_conversation_tasks={"client-1": task},
+            context=ctx,
+            heard_response="baru terdengar ini",
+        )
+        rows = get_history("xchar", "sess-1")
+        ai_rows = [r for r in rows if r.get("role") == "ai"]
+        self.assertEqual(len(ai_rows), 1)
+        self.assertEqual(ai_rows[0].get("msg_id"), "msg-turn-3")
 
 
 if __name__ == "__main__":

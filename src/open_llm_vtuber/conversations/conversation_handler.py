@@ -7,7 +7,7 @@ from fastapi import WebSocket
 from loguru import logger
 
 from ..chat_group import ChatGroupManager
-from ..chat_history_manager import store_message
+from ..chat_history_manager import load_message_snapshot, store_message
 from ..service_context import ServiceContext
 from .group_conversation import process_group_conversation
 from .single_conversation import process_single_conversation
@@ -292,42 +292,85 @@ async def handle_individual_interrupt(
     context: ServiceContext,
     heard_response: str,
 ):
-    if client_uid in current_conversation_tasks:
-        task = current_conversation_tasks[client_uid]
-        if task and not task.done():
-            task.cancel()
-            logger.info("🛑 Conversation task was successfully interrupted")
-
+    if client_uid not in current_conversation_tasks:
+        return
+    task = current_conversation_tasks[client_uid]
+    if task is not None and task.done():
+        # The turn already finished and persisted its canonical row (or
+        # failed on its own). An interrupt arriving now must not append a
+        # duplicate ai row or a marker for a turn that was not cut short,
+        # and must not truncate the agent's memory to the heard prefix.
+        logger.info("Interrupt for already-finished turn ignored (no rows added)")
+        return
+    msg_id = str(getattr(task, "_olv_msg_id", "") or "") if task else ""
+    if task and not task.done():
+        task.cancel()
+        # Await the cancellation (bounded) BEFORE touching history: the
+        # turn's own abort path restores its provisional row to the
+        # accepted prefix, and appending rows while it is still unwinding
+        # raced that write and duplicated the ai row.
         try:
-            context.agent_engine.handle_interrupt(heard_response)
-        except Exception as e:
-            logger.error(f"Error handling interrupt: {e}")
-
-        if context.history_uid:
-            # Only persist the AI turn when something was actually spoken. The
-            # client sends `interrupt-signal` when a new message arrives
-            # mid-turn, so an interrupt raised before the first sentence leaves
-            # `heard_response` empty; storing that produced an empty assistant
-            # turn in the transcript (fed back into the next LLM context and
-            # rendered as a blank bubble). Same guard as the normal completion
-            # path in single_conversation (`if ... and full_response`). The
-            # "[Interrupted by user]" marker is always kept so the transcript
-            # still records that the turn was cut short.
-            if heard_response and heard_response.strip():
-                store_message(
-                    conf_uid=context.character_config.conf_uid,
-                    history_uid=context.history_uid,
-                    role="ai",
-                    content=heard_response,
-                    name=context.character_config.character_name,
-                    avatar=context.character_config.avatar,
-                )
-            store_message(
-                conf_uid=context.character_config.conf_uid,
-                history_uid=context.history_uid,
-                role="system",
-                content="[Interrupted by user]",
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise  # our own cancellation, not the turn's
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Interrupted turn did not stop within 5s; proceeding to "
+                "history bookkeeping without it"
             )
+        except Exception as error:
+            logger.debug(
+                "Interrupted turn finished with: type={}", type(error).__name__
+            )
+        logger.info("🛑 Conversation task was successfully interrupted")
+
+    try:
+        context.agent_engine.handle_interrupt(heard_response)
+    except Exception as e:
+        logger.error(f"Error handling interrupt: {e}")
+
+    if context.history_uid:
+        conf_uid = context.character_config.conf_uid
+        # Only persist the AI turn when something was actually spoken. The
+        # client sends `interrupt-signal` when a new message arrives
+        # mid-turn, so an interrupt raised before the first sentence leaves
+        # `heard_response` empty; storing that produced an empty assistant
+        # turn in the transcript (fed back into the next LLM context and
+        # rendered as a blank bubble). Same guard as the normal completion
+        # path in single_conversation (`if ... and full_response`). The
+        # "[Interrupted by user]" marker is always kept so the transcript
+        # still records that the turn was cut short.
+        #
+        # If the turn already persisted its provisional row under its
+        # msg_id (persist-before-send), that row IS the heard prefix:
+        # appending heard_response again duplicated the ai row. Only store
+        # when no such row exists, and then under the same msg_id so a
+        # later retry upserts instead of appending.
+        already_persisted = False
+        if msg_id:
+            readable, previous = load_message_snapshot(
+                conf_uid, context.history_uid, "ai", msg_id
+            )
+            already_persisted = bool(
+                readable and previous is not None and str(previous.get("content") or "").strip()
+            )
+        if heard_response and heard_response.strip() and not already_persisted:
+            store_message(
+                conf_uid=conf_uid,
+                history_uid=context.history_uid,
+                role="ai",
+                content=heard_response,
+                name=context.character_config.character_name,
+                avatar=context.character_config.avatar,
+                msg_id=msg_id or None,
+            )
+        store_message(
+            conf_uid=conf_uid,
+            history_uid=context.history_uid,
+            role="system",
+            content="[Interrupted by user]",
+        )
 
 
 async def handle_group_interrupt(

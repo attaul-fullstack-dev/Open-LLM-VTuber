@@ -117,6 +117,7 @@ from ...episodic_memory import (
     retrieve_episodic_events,
 )
 from ...attachment_memory import (
+    attachment_selection_generation,
     clear_attachment_memories,
     delete_attachment_memory,
     describe_and_store_attachments,
@@ -2108,14 +2109,24 @@ class BasicMemoryAgent(AgentInterface):
         query = self._episodic_query_text()
         if not self._character_conf_uid or not query:
             return []
+        # Shared invalidation generation: a purge/delete/clear issued
+        # through ANOTHER client/agent bumps it, so this agent's cached
+        # selection (built under the old generation) is dropped instead of
+        # re-injecting deleted summaries.
+        generation = attachment_selection_generation(self._character_conf_uid)
         cached = getattr(self, "_attachment_selection_cache", None)
-        if isinstance(cached, tuple) and cached[0] == query:
-            return list(cached[1])
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 3
+            and cached[0] == query
+            and cached[1] == generation
+        ):
+            return list(cached[2])
         started = time.perf_counter()
         records = load_attachment_memories(self._character_conf_uid) or []
         if not records:
             logger.debug("Attachment retrieval: no stored records.")
-            self._attachment_selection_cache = (query, [])
+            self._attachment_selection_cache = (query, generation, [])
             return []
         selected = (
             retrieve_attachment_memories(
@@ -2137,7 +2148,7 @@ class BasicMemoryAgent(AgentInterface):
                 len(query),
                 len(records),
             )
-        self._attachment_selection_cache = (query, list(selected))
+        self._attachment_selection_cache = (query, generation, list(selected))
         return list(selected)
 
     def _attachment_context_for_prompt(self) -> str:

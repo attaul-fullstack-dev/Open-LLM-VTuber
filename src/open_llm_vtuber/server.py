@@ -83,7 +83,10 @@ class WebSocketServer:
         self.app.add_middleware(
             CORSMiddleware,
             allow_origins=["*"],
-            allow_credentials=True,
+            # No cookie/auth session exists in this app; credentialed CORS
+            # with a wildcard origin is both invalid for browsers and a
+            # needless exposure if auth is ever added (recovery audit).
+            allow_credentials=False,
             allow_methods=["*"],
             allow_headers=["*"],
         )        # Include routes, passing the context instance

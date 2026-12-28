@@ -80,7 +80,7 @@ class VoiceOutputPersistenceSuite(unittest.IsolatedAsyncioTestCase):
 
         await handler._handle_voice_output_toggle(ws1, "conn1", {"enabled": False})
         self.assertFalse(ctx1.voice_output_enabled)
-        self.assertEqual(ws1.messages[-1], {"type": "voice-output-state", "enabled": False})
+        self.assertEqual(ws1.messages[-1], {"type": "voice-output-state", "enabled": False, "persisted": True})
 
         # 2. Connection 1 disconnects
         await handler.handle_disconnect("conn1")
@@ -132,13 +132,13 @@ class VoiceOutputPersistenceSuite(unittest.IsolatedAsyncioTestCase):
         await handler._handle_voice_output_toggle(ws, "user_client", {"enabled": False})
         self.assertFalse(ctx.voice_output_enabled)
         self.assertFalse(get_character_voice_output_enabled(self.conf_uid))
-        self.assertEqual(ws.messages[-1], {"type": "voice-output-state", "enabled": False})
+        self.assertEqual(ws.messages[-1], {"type": "voice-output-state", "enabled": False, "persisted": True})
 
         # Turn ON
         await handler._handle_voice_output_toggle(ws, "user_client", {"enabled": True})
         self.assertTrue(ctx.voice_output_enabled)
         self.assertTrue(get_character_voice_output_enabled(self.conf_uid))
-        self.assertEqual(ws.messages[-1], {"type": "voice-output-state", "enabled": True})
+        self.assertEqual(ws.messages[-1], {"type": "voice-output-state", "enabled": True, "persisted": True})
 
     # -------------------------------------------------------------------------
     # TEST 7: Multiple concurrent WebSocket connections synchronized
@@ -160,8 +160,8 @@ class VoiceOutputPersistenceSuite(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(ctx_a.voice_output_enabled)
         self.assertFalse(ctx_b.voice_output_enabled)
-        self.assertEqual(ws_a.messages[-1], {"type": "voice-output-state", "enabled": False})
-        self.assertEqual(ws_b.messages[-1], {"type": "voice-output-state", "enabled": False})
+        self.assertEqual(ws_a.messages[-1], {"type": "voice-output-state", "enabled": False, "persisted": True})
+        self.assertEqual(ws_b.messages[-1], {"type": "voice-output-state", "enabled": False, "persisted": True})
 
     # -------------------------------------------------------------------------
     # TEST 8 & 9: Text functional and zero ElevenLabs calls throughout OFF

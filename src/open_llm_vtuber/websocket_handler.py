@@ -687,6 +687,18 @@ class WebSocketHandler:
     # Proactive V2 — deterministic gate, persisted budget, trigger priority
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _budget_cache_key(client_uid: str, conf_uid: Optional[str]) -> str:
+        """Cache key for proactive accounting: the CHARACTER, not the client.
+
+        The persisted budget file is per-character, so two clients (tabs) of
+        the same character must share one in-memory state object. Keying by
+        client_uid gave each tab its own copy loaded from the same file;
+        whichever tab persisted last silently rewound the other's counts.
+        Clients without a character keep a private, unpersisted bucket.
+        """
+        return f"conf:{conf_uid}" if conf_uid else f"client:{client_uid}"
+
     def _budget_state(
         self, client_uid: str, conf_uid: Optional[str]
     ) -> ProactiveBudgetState:
@@ -699,19 +711,48 @@ class WebSocketHandler:
         if store is None:
             store = {}
             self._proactive_budget_state = store
-        state = store.get(client_uid)
+        key = self._budget_cache_key(client_uid, conf_uid)
+        state = store.get(key)
         if state is None:
             state = (
                 load_proactive_state(conf_uid) if conf_uid else ProactiveBudgetState()
             )
-            self._proactive_budget_state[client_uid] = state
+            store[key] = state
         return state
 
     def _persist_budget(self, client_uid: str, conf_uid: Optional[str]) -> None:
-        state = getattr(self, "_proactive_budget_state", {}).get(client_uid)
+        state = getattr(self, "_proactive_budget_state", {}).get(
+            self._budget_cache_key(client_uid, conf_uid)
+        )
         if state is None or not conf_uid:
             return
         save_proactive_state(conf_uid, state)
+
+    def _evict_budget_if_unused(
+        self, client_uid: str, conf_uid: Optional[str]
+    ) -> None:
+        """Drop the cached budget when its last client disconnects.
+
+        Persists first, so eviction can never lose counts; the next client
+        of the character reloads from disk. While another client of the same
+        character is still connected the shared object stays put.
+        """
+        store = getattr(self, "_proactive_budget_state", None)
+        if not store:
+            return
+        if conf_uid:
+            for other_uid, other_ctx in list(
+                getattr(self, "client_contexts", {}).items()
+            ):
+                if other_uid == client_uid:
+                    continue
+                other_conf = getattr(
+                    getattr(other_ctx, "character_config", None), "conf_uid", None
+                )
+                if other_conf == conf_uid:
+                    return  # still in use by a sibling client
+            self._persist_budget(client_uid, conf_uid)
+        store.pop(self._budget_cache_key(client_uid, conf_uid), None)
 
     @staticmethod
     def _meaningful_life_event(
@@ -2073,7 +2114,7 @@ class WebSocketHandler:
             json.dumps(
                 {
                     "type": "set-model-and-conf",
-                    "model_info": session_service_context.live2d_model.model_info,
+                    "model_info": session_service_context.live2d_model.model_info if session_service_context.live2d_model else {},
                     "conf_name": session_service_context.character_config.conf_name,
                     "conf_uid": session_service_context.character_config.conf_uid,
                     "client_uid": client_uid,
@@ -2252,6 +2293,14 @@ class WebSocketHandler:
         # Clean up other client data
         self.client_connections.pop(client_uid, None)
         self.client_contexts.pop(client_uid, None)
+        # Budget cache is keyed by character: evict only when no sibling
+        # client of the same character remains (persists before dropping).
+        self._evict_budget_if_unused(
+            client_uid,
+            getattr(
+                getattr(context, "character_config", None), "conf_uid", None
+            ),
+        )
         self._protocol_registry().pop(client_uid, None)
         self.received_data_buffers.pop(client_uid, None)
         self._proactive_states.pop(client_uid, None)
@@ -2999,6 +3048,7 @@ class WebSocketHandler:
             context.character_config.conf_uid,
             history_uid,
         )
+        attachment_cascade_failed = False
         if success:
             # Attachment memories reference their source conversation, so
             # they must not outlive it. Episodic events intentionally keep
@@ -3007,7 +3057,16 @@ class WebSocketHandler:
                 context.character_config.conf_uid,
                 history_uid,
             )
-            if removed_attachments:
+            if removed_attachments < 0:
+                # -1 = cascade could not be persisted; never present it
+                # as "nothing to remove".
+                attachment_cascade_failed = True
+                logger.warning(
+                    "Attachment memory cascade failed for history delete: "
+                    "history_uid={}",
+                    history_uid,
+                )
+            elif removed_attachments:
                 logger.info(
                     "Attachment memories cascaded with history delete: "
                     "history_uid={} removed={}",
@@ -3020,6 +3079,7 @@ class WebSocketHandler:
                     "type": "history-deleted",
                     "success": success,
                     "history_uid": history_uid,
+                    "attachment_cascade_failed": attachment_cascade_failed,
                 }
             )
         )
@@ -3305,8 +3365,13 @@ class WebSocketHandler:
                 try:
                     success = bool(remove(text, exact=True))
                 except TypeError:
-                    # Legacy facade without the keyword: overlap mode.
-                    success = bool(remove(text))
+                    # Fail closed: retrying in overlap mode could delete
+                    # sibling rows the user never picked. Report failure.
+                    logger.warning(
+                        "Character memory exact delete rejected by agent "
+                        "facade; not retrying in overlap mode"
+                    )
+                    success = False
             await websocket.send_text(
                 json.dumps(
                     {
@@ -3924,13 +3989,32 @@ class WebSocketHandler:
         durably into the character state.
         """
         context = self.client_contexts.get(client_uid)
-        enabled = bool(data.get("enabled", True))
         if context is None:
             return
+        raw_enabled = data.get("enabled", True)
+        if isinstance(raw_enabled, str):
+            # bool("false") is True; parse string forms explicitly.
+            enabled = raw_enabled.strip().lower() not in (
+                "false",
+                "0",
+                "off",
+                "no",
+                "",
+            )
+        else:
+            enabled = bool(raw_enabled)
         context.voice_output_enabled = enabled
         char_cfg = getattr(context, "character_config", None)
         conf_uid = getattr(char_cfg, "conf_uid", "default") if char_cfg else "default"
-        set_character_voice_output_enabled(conf_uid, enabled)
+        persisted = set_character_voice_output_enabled(conf_uid, enabled) is not None
+        if not persisted:
+            # Session state applies now, but do not claim durability:
+            # the preference will revert on restart (recovery R-26).
+            logger.warning(
+                "Voice output preference for conf={} could not be persisted; "
+                "session-only until restart",
+                conf_uid,
+            )
         if hasattr(self, "default_context_cache") and self.default_context_cache:
             self.default_context_cache.voice_output_enabled = enabled
 
@@ -3941,7 +4025,13 @@ class WebSocketHandler:
             enabled,
         )
 
-        notification = json.dumps({"type": "voice-output-state", "enabled": enabled})
+        notification = json.dumps(
+            {
+                "type": "voice-output-state",
+                "enabled": enabled,
+                "persisted": persisted,
+            }
+        )
         # Keep concurrent WebSocket sessions sharing this conf_uid synchronized
         for other_uid, other_context in list(self.client_contexts.items()):
             other_char_cfg = getattr(other_context, "character_config", None)
@@ -4006,7 +4096,7 @@ class WebSocketHandler:
             json.dumps(
                 {
                     "type": "set-model-and-conf",
-                    "model_info": context.live2d_model.model_info,
+                    "model_info": context.live2d_model.model_info if context.live2d_model else {},
                     "conf_name": context.character_config.conf_name,
                     "conf_uid": context.character_config.conf_uid,
                     "client_uid": client_uid,

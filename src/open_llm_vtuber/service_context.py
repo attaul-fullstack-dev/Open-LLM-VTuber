@@ -308,62 +308,94 @@ class ServiceContext:
         Parameters:
         - config (Dict): The configuration dictionary.
         """
-        if not self.config:
+        # Recovery R-30: config switch must be atomic. Snapshot every
+        # subsystem reference (and deep copies of configs, which init_*
+        # mutate in place) so a failure mid-sequence restores the exact
+        # previous state instead of leaving a half-applied switch.
+        def _deep_copy(value):
+            return value.model_copy(deep=True) if hasattr(value, "model_copy") else value
+
+        _snapshot = (
+            _deep_copy(self.config),
+            _deep_copy(self.system_config),
+            _deep_copy(self.character_config),
+            self.live2d_model,
+            self.asr_engine,
+            self.tts_engine,
+            self.vad_engine,
+            self.agent_engine,
+            self.translate_engine,
+        )
+        try:
+            if not self.config:
+                self.config = config
+
+            if not self.system_config:
+                self.system_config = config.system_config
+
+            if not self.character_config:
+                self.character_config = config.character_config
+
+            # update all sub-configs
+
+            # init live2d from character config
+            self.init_live2d(config.character_config.live2d_model_name)
+
+            # init asr from character config
+            self.init_asr(config.character_config.asr_config)
+
+            # init tts from character config
+            self.init_tts(config.character_config.tts_config)
+
+            # init vad from character config
+            self.init_vad(config.character_config.vad_config)
+
+            # Initialize shared ToolAdapter if it doesn't exist yet
+            if (
+                not self.tool_adapter
+                and config.character_config.agent_config.agent_settings.basic_memory_agent.use_mcpp
+            ):
+                if not self.mcp_server_registery:
+                    logger.info(
+                        "Initializing shared ServerRegistry within load_from_config."
+                    )
+                    self.mcp_server_registery = ServerRegistry()
+                logger.info("Initializing shared ToolAdapter within load_from_config.")
+                self.tool_adapter = ToolAdapter(server_registery=self.mcp_server_registery)
+
+            # Initialize MCP Components before initializing Agent
+            await self._init_mcp_components(
+                config.character_config.agent_config.agent_settings.basic_memory_agent.use_mcpp,
+                config.character_config.agent_config.agent_settings.basic_memory_agent.mcp_enabled_servers,
+            )
+
+            # init agent from character config
+            await self.init_agent(
+                config.character_config.agent_config,
+                config.character_config.persona_prompt,
+            )
+
+            self.init_translate(
+                config.character_config.tts_preprocessor_config.translator_config
+            )
+
+            # store typed config references
             self.config = config
-
-        if not self.system_config:
-            self.system_config = config.system_config
-
-        if not self.character_config:
+            self.system_config = config.system_config or self.system_config
             self.character_config = config.character_config
-
-        # update all sub-configs
-
-        # init live2d from character config
-        self.init_live2d(config.character_config.live2d_model_name)
-
-        # init asr from character config
-        self.init_asr(config.character_config.asr_config)
-
-        # init tts from character config
-        self.init_tts(config.character_config.tts_config)
-
-        # init vad from character config
-        self.init_vad(config.character_config.vad_config)
-
-        # Initialize shared ToolAdapter if it doesn't exist yet
-        if (
-            not self.tool_adapter
-            and config.character_config.agent_config.agent_settings.basic_memory_agent.use_mcpp
-        ):
-            if not self.mcp_server_registery:
-                logger.info(
-                    "Initializing shared ServerRegistry within load_from_config."
-                )
-                self.mcp_server_registery = ServerRegistry()
-            logger.info("Initializing shared ToolAdapter within load_from_config.")
-            self.tool_adapter = ToolAdapter(server_registery=self.mcp_server_registery)
-
-        # Initialize MCP Components before initializing Agent
-        await self._init_mcp_components(
-            config.character_config.agent_config.agent_settings.basic_memory_agent.use_mcpp,
-            config.character_config.agent_config.agent_settings.basic_memory_agent.mcp_enabled_servers,
-        )
-
-        # init agent from character config
-        await self.init_agent(
-            config.character_config.agent_config,
-            config.character_config.persona_prompt,
-        )
-
-        self.init_translate(
-            config.character_config.tts_preprocessor_config.translator_config
-        )
-
-        # store typed config references
-        self.config = config
-        self.system_config = config.system_config or self.system_config
-        self.character_config = config.character_config
+        except Exception:
+            (
+                self.config,
+                self.system_config,
+                self.character_config,
+                self.live2d_model,
+                self.asr_engine,
+                self.tts_engine,
+                self.vad_engine,
+                self.agent_engine,
+                self.translate_engine,
+            ) = _snapshot
+            raise
 
     def init_live2d(self, live2d_model_name: str) -> None:
         logger.info(f"Initializing Live2D: {live2d_model_name}")
@@ -373,6 +405,9 @@ class ServiceContext:
         except Exception as e:
             logger.critical(f"Error initializing Live2D: {e}")
             logger.critical("Try to proceed without Live2D...")
+            # Never keep the previous model: a failed switch must not
+            # report success with a stale avatar (recovery R-30).
+            self.live2d_model = None
 
     def init_asr(self, asr_config: ASRConfig) -> None:
         if not self.asr_engine or (self.character_config.asr_config != asr_config):
@@ -596,7 +631,7 @@ class ServiceContext:
                     json.dumps(
                         {
                             "type": "set-model-and-conf",
-                            "model_info": self.live2d_model.model_info,
+                            "model_info": self.live2d_model.model_info if self.live2d_model else {},
                             "conf_name": self.character_config.conf_name,
                             "conf_uid": self.character_config.conf_uid,
                         }

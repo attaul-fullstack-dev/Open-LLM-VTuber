@@ -1322,10 +1322,12 @@ class FetchHandlerTests(unittest.IsolatedAsyncioTestCase):
         # (idle) and the local hour reads evening.
         import unittest.mock as mock
 
-        real_datetime = datetime
-        with mock.patch("src.open_llm_vtuber.world_state.datetime") as mock_dt:
-            mock_dt.now.return_value = base + timedelta(hours=9)
-            mock_dt.fromisoformat.side_effect = real_datetime.fromisoformat
+        # Canonical clock: world_state.utcnow comes from time_provider;
+        # patching world_state.datetime no longer controls the fetch path.
+        with mock.patch(
+            "src.open_llm_vtuber.world_state.utcnow",
+            return_value=base + timedelta(hours=9),
+        ):
             payload = await self._fetch(
                 handler, {"type": "fetch-world-state", "timezone": "Asia/Jakarta"}
             )

@@ -248,11 +248,19 @@ class TTSTaskManager:
 
     @staticmethod
     def _emotion_tags_allowed(tts_engine: TTSInterface) -> bool:
-        """True only for ElevenLabs engines with tags enabled (fail-soft)."""
+        """True only for ElevenLabs v3 engines with tags enabled (fail-soft).
+
+        Audio emotion tags ([happy], [sad], ...) are an ElevenLabs v3
+        feature. On v4/other models the tag may be ignored or read aloud,
+        so unknown/non-v3 model ids never receive tags.
+        """
         try:
             if not tts_engine.__class__.__module__.endswith(".elevenlabs_tts"):
                 return False
-            return bool(getattr(tts_engine, "emotion_tags_enabled", True))
+            if not bool(getattr(tts_engine, "emotion_tags_enabled", True)):
+                return False
+            model_id = str(getattr(tts_engine, "model_id", "") or "").lower()
+            return "eleven_v3" in model_id
         except Exception:
             return False
 

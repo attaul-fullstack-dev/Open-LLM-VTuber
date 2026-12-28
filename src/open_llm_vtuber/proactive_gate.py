@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
@@ -277,20 +279,61 @@ def load_proactive_state(
         return ProactiveBudgetState()
 
 
+# One lock per state file: two clients of the same character (or a timer and
+# a user turn) saving concurrently must serialise instead of interleaving
+# writes through one shared temp path.
+_SAVE_LOCKS: Dict[str, threading.Lock] = {}
+_SAVE_LOCKS_GUARD = threading.Lock()
+
+
+def _save_lock(path: str) -> threading.Lock:
+    key = os.path.abspath(path)
+    with _SAVE_LOCKS_GUARD:
+        lock = _SAVE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SAVE_LOCKS[key] = lock
+        return lock
+
+
 def save_proactive_state(
     conf_uid: str, state: ProactiveBudgetState, base_dir: str = STATE_DIR
 ) -> bool:
-    """Persist atomically. Never raises into the conversation path."""
+    """Persist atomically. Never raises into the conversation path.
+
+    Unique temp file per save (a fixed ``<path>.tmp`` lets concurrent saves
+    truncate/replace each other's payload), fsync before the atomic rename,
+    and a per-file lock so the last writer wins whole, never torn.
+    """
+    temporary = ""
     try:
         path = state_path(conf_uid, base_dir)
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        temporary = f"{path}.tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(state.to_dict(), handle, indent=1)
-        os.replace(temporary, path)
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        with _save_lock(path):
+            temporary = f"{path}.{uuid.uuid4().hex}.tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(state.to_dict(), handle, indent=1)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            temporary = ""
+            try:
+                dir_fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass  # directory fsync is best-effort (not on every FS)
         return True
     except Exception as error:
         logger.warning("Proactive state not persisted: type={}", type(error).__name__)
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
         return False
 
 
