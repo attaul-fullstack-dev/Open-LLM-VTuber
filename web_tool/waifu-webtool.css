@@ -1,0 +1,29 @@
+*{box-sizing:border-box}
+html{color-scheme:dark;background:#161616}
+body{font-family:Inter,Roboto,"Noto Sans",sans-serif;background:#161616;color:#f2f2f2;max-width:800px;margin:0 auto;padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));overflow-wrap:anywhere}
+h1{font-size:22px;font-weight:500;color:#f2f2f2;border-bottom:1px solid rgba(255,255,255,.14);padding-bottom:12px;margin:8px 0 16px}
+h2{font-size:17px;font-weight:500;color:#f2f2f2;margin:0 0 12px}
+.section{margin-bottom:12px;padding:16px;border:1px solid rgba(255,255,255,.14);border-radius:19px;background:rgba(44,44,46,.92);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+.controls,.record-controls,.upload-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.controls{margin-bottom:12px}
+.button,button{min-height:42px;padding:8px 14px;margin:4px 0;border:1px solid rgba(255,255,255,.14);border-radius:12px;background:#3e3e41;color:#f2f2f2;font:inherit;font-size:14px;cursor:pointer}
+#startRecording,#generateSpeech{background:#e51d40;border-color:#e51d40;color:#fff}
+.button:hover:not(:disabled){filter:brightness(1.12)}
+.button:disabled{background:#303032;color:#999;cursor:not-allowed}
+textarea{display:block;width:100%;min-height:110px;margin:10px 0;padding:10px 12px;border:1px solid rgba(255,255,255,.14);border-radius:12px;background:#222;color:#f2f2f2;font:16px/22px Inter,Roboto,"Noto Sans",sans-serif;resize:vertical}
+textarea::placeholder{color:#a5a5a5}
+.file-input{max-width:100%;color:#cfcfcf;font-size:13px}
+.file-input::file-selector-button{margin-right:8px;padding:8px 12px;border:1px solid rgba(255,255,255,.14);border-radius:12px;background:#3e3e41;color:#f2f2f2}
+.status{margin:8px 0;padding:8px 12px;border-radius:12px;font-size:13px;color:#cfcfcf}
+.status:empty{display:none}
+.error{background:rgba(229,29,64,.15);color:#ff9b9e}
+.success{background:rgba(142,213,176,.12);color:#8ed5b0}
+#audioPlayer{display:block;width:100%;max-width:100%;margin:10px 0}
+:focus-visible{outline:2px solid rgba(255,255,255,.65);outline-offset:2px}
+@media(min-width:768px){body{padding:24px}.section{padding:20px}}
+
+/* Compact secondary page */
+body{zoom:.82}
+@media(max-width:1023.98px){body{zoom:.75}}
+.section{margin-bottom:10px;padding:12px}
+textarea{min-height:90px}
