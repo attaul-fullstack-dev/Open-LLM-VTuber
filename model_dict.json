@@ -35,7 +35,19 @@
             "cheer": 3,
             "confident": 3,
             "touched": 3,
-            "bow": 0
+            "bow": 0,
+            "wink": 3,
+            "peace": 3,
+            "tsundere": 2,
+            "proud": 3,
+            "giggle": 3,
+            "flustered": 6,
+            "shrug": 0,
+            "salute": 3,
+            "point_you": 2,
+            "pray": 3,
+            "shock": 1,
+            "yawn": 1
         },
         "tapMotions": {
             "HitAreaHead": {
@@ -81,7 +93,19 @@
         "cheer": 3,
         "confident": 3,
         "touched": 3,
-        "bow": 0
+        "bow": 0,
+        "wink": 3,
+        "peace": 3,
+        "tsundere": 2,
+        "proud": 3,
+        "giggle": 3,
+        "flustered": 6,
+        "shrug": 0,
+        "salute": 3,
+        "point_you": 2,
+        "pray": 3,
+        "shock": 1,
+        "yawn": 1
       }
   }
 ]
