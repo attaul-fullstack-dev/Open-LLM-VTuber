@@ -101,12 +101,12 @@ class VoiceOutputToggleBackendTests(unittest.IsolatedAsyncioTestCase):
         await handler._handle_voice_output_toggle(websocket, "client", {"enabled": False})
         self.assertFalse(context.voice_output_enabled)
         self.assertEqual(len(websocket.messages), 1)
-        self.assertEqual(websocket.messages[0], {"type": "voice-output-state", "enabled": False})
+        self.assertEqual(websocket.messages[0], {"type": "voice-output-state", "enabled": False, "persisted": True})
 
         await handler._handle_voice_output_toggle(websocket, "client", {"enabled": True})
         self.assertTrue(context.voice_output_enabled)
         self.assertEqual(len(websocket.messages), 2)
-        self.assertEqual(websocket.messages[1], {"type": "voice-output-state", "enabled": True})
+        self.assertEqual(websocket.messages[1], {"type": "voice-output-state", "enabled": True, "persisted": True})
 
     async def test_callable_synthesize_audio_skips_when_context_is_false(self):
         """Callable synthesize_audio dynamically evaluated as False must skip engine call."""
@@ -218,9 +218,9 @@ class VoiceOutputToggleBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ctx1.voice_output_enabled)
         self.assertFalse(ctx2.voice_output_enabled)
         # Client 1 received direct confirmation
-        self.assertEqual(ws1.messages, [{"type": "voice-output-state", "enabled": False}])
+        self.assertEqual(ws1.messages, [{"type": "voice-output-state", "enabled": False, "persisted": True}])
         # Client 2 received broadcast notification
-        self.assertEqual(ws2.messages, [{"type": "voice-output-state", "enabled": False}])
+        self.assertEqual(ws2.messages, [{"type": "voice-output-state", "enabled": False, "persisted": True}])
 
     def test_character_state_voice_output_persistence(self):
         """Verify durable persistence of voice output preference in character state."""

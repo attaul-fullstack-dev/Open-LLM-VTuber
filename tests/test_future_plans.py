@@ -122,7 +122,9 @@ class CaptureTest(unittest.TestCase):
             ("nanti aku mau nanya hasil lab", False),
             ("nanti 2 jam lagi aku mau nanya hasil lab", True),
             ("Besok gw mau beli monitor baru yang besar.", True),
-            ("Rencana gw mau belajar gitar tahun depan.", False),
+            # R-20: "tahun depan" now resolves to +1 year instead of
+            # rendering as a dated anchor with no due date.
+            ("Rencana gw mau belajar gitar tahun depan.", True),
         )
         for text, has_due in cases:
             with self.subTest(text=text):

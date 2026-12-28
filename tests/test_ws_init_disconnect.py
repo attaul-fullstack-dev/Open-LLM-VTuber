@@ -104,6 +104,7 @@ class TestWebSocketInitDisconnect(unittest.IsolatedAsyncioTestCase):
             conf_name="Mili", conf_uid="id_mili_01"
         )
         mock_session_ctx.live2d_model = SimpleNamespace(model_info={})
+        mock_session_ctx.voice_output_enabled = True
 
         log_buffer = StringIO()
         sink_id = logger.add(log_buffer, level="DEBUG", format="{level} | {message}")
@@ -203,6 +204,7 @@ class TestWebSocketInitDisconnect(unittest.IsolatedAsyncioTestCase):
             conf_name="Mili", conf_uid="id_mili_01"
         )
         mock_session_ctx.live2d_model = SimpleNamespace(model_info={"name": "mili"})
+        mock_session_ctx.voice_output_enabled = True
 
         with patch.object(
             self.handler,

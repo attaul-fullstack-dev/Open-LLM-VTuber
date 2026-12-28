@@ -298,6 +298,23 @@ class SentenceWithTags:
     tags: List[TagInfo]  # List of tags from outermost to innermost
 
 
+# Reasoning blocks leak under several spellings depending on the provider
+# (<think>, <thinking>, <reasoning>, any case, optional attributes). They are
+# one family: whenever any of them is a valid tag, all of them are recognised
+# and normalised to the canonical name "think" so downstream display/TTS/
+# history filters only ever have to check one name.
+THINK_TAG_FAMILY = ("think", "thinking", "reasoning")
+
+
+def canonical_tag_name(name: str) -> str:
+    lowered = str(name or "").strip().lower()
+    return "think" if lowered in THINK_TAG_FAMILY else lowered
+
+
+def is_think_tag(name: str) -> bool:
+    return canonical_tag_name(name) == "think"
+
+
 class SentenceDivider:
     def __init__(
         self,
@@ -315,7 +332,26 @@ class SentenceDivider:
         """
         self.faster_first_response = faster_first_response
         self.segment_method = segment_method
-        self.valid_tags = valid_tags or ["think"]
+        requested = [str(tag).strip().lower() for tag in (valid_tags or ["think"])]
+        # Asking for any reasoning tag opts into the whole family; other tags
+        # keep their literal (lower-cased) names.
+        expanded: List[str] = []
+        for tag in requested:
+            if tag in THINK_TAG_FAMILY:
+                for member in THINK_TAG_FAMILY:
+                    if member not in expanded:
+                        expanded.append(member)
+            elif tag and tag not in expanded:
+                expanded.append(tag)
+        self.valid_tags = expanded or ["think"]
+        # One regex for every tag spelling: optional closing slash, name,
+        # optional attributes, optional self-closing slash. Case-insensitive
+        # so <THINK> cannot slip past a lower-case allow-list.
+        names = "|".join(re.escape(tag) for tag in self.valid_tags)
+        self._tag_re = re.compile(
+            r"<\s*(/?)\s*(" + names + r")\b[^>]*?(/?)\s*>",
+            re.IGNORECASE,
+        )
         self._is_first_sentence = True
         self._buffer = ""
         # Replace active_tags dict with a stack to handle nesting
@@ -350,44 +386,16 @@ class SentenceDivider:
         Returns:
             Tuple of (TagInfo if tag found else None, remaining text)
         """
-        # Find the first occurrence of any tag
-        first_tag = None
-        first_pos = len(text)
-        tag_type = None
-        matched_tag = None
-
-        # Check for self-closing tags
-        for tag in self.valid_tags:
-            pattern = f"<{tag}/>"
-            match = re.search(pattern, text)
-            if match and match.start() < first_pos:
-                first_pos = match.start()
-                first_tag = match
-                tag_type = TagState.SELF_CLOSING
-                matched_tag = tag
-
-        # Check for opening tags
-        for tag in self.valid_tags:
-            pattern = f"<{tag}>"
-            match = re.search(pattern, text)
-            if match and match.start() < first_pos:
-                first_pos = match.start()
-                first_tag = match
-                tag_type = TagState.START
-                matched_tag = tag
-
-        # Check for closing tags
-        for tag in self.valid_tags:
-            pattern = f"</{tag}>"
-            match = re.search(pattern, text)
-            if match and match.start() < first_pos:
-                first_pos = match.start()
-                first_tag = match
-                tag_type = TagState.END
-                matched_tag = tag
-
+        first_tag = self._tag_re.search(text)
         if not first_tag:
             return None, text
+        matched_tag = canonical_tag_name(first_tag.group(2))
+        if first_tag.group(1):
+            tag_type = TagState.END
+        elif first_tag.group(3):
+            tag_type = TagState.SELF_CLOSING
+        else:
+            tag_type = TagState.START
 
         # Handle the found tag
         if tag_type == TagState.START:
@@ -416,16 +424,10 @@ class SentenceDivider:
             if not self._buffer.strip():
                 break
 
-            # Find the next tag position
-            next_tag_pos = len(self._buffer)
-            tag_pattern_found = None
-            for tag in self.valid_tags:
-                patterns = [f"<{tag}>", f"</{tag}>", f"<{tag}/>"]
-                for pattern in patterns:
-                    pos = self._buffer.find(pattern)
-                    if pos != -1 and pos < next_tag_pos:
-                        next_tag_pos = pos
-                        tag_pattern_found = pattern  # Store the found pattern
+            # Find the next tag position (any spelling/case/attributes).
+            tag_match = self._tag_re.search(self._buffer)
+            next_tag_pos = tag_match.start() if tag_match else len(self._buffer)
+            tag_pattern_found = tag_match.group(0) if tag_match else None
 
             if next_tag_pos == 0:
                 # Tag is at the start of buffer

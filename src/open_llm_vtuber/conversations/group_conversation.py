@@ -1,6 +1,7 @@
 from typing import Any, Dict, List, Optional, Union
 import asyncio
 import json
+import uuid
 from loguru import logger
 from fastapi import WebSocket
 import numpy as np
@@ -13,6 +14,7 @@ from .conversation_utils import (
     process_user_input,
     finalize_conversation_turn,
     cleanup_conversation,
+    send_canonical_final,
     EMOJI_LIST,
 )
 from .types import (
@@ -110,7 +112,7 @@ async def process_group_conversation(
 
         state.conversation_history = [f"{human_name}: {input_text}"]
 
-        is_first_responder = False
+        is_first_responder = True
         # Main conversation loop
         while state.group_queue:
             try:
@@ -132,6 +134,7 @@ async def process_group_conversation(
                     images=images,
                     tts_manager=tts_managers[current_member_uid],
                     metadata=current_metadata,
+                    skip_history=bool(skip_history),
                 )
             except Exception as e:
                 logger.error(f"Error in group member turn: {e}")
@@ -238,6 +241,7 @@ async def handle_group_member_turn(
     images: Optional[List[Dict[str, Any]]],
     tts_manager: TTSTaskManager,
     metadata: Optional[Dict[str, Any]] = None,
+    skip_history: bool = False,
 ) -> None:
     """Handle a single group member's conversation turn"""
     # Update current speaker before processing
@@ -300,18 +304,51 @@ async def handle_group_member_turn(
             "Appended complete response (chars={})", len(full_response)
         )
 
-        for member_uid in group_members:
-            member_context = client_contexts[member_uid]
-            store_message(
-                conf_uid=member_context.character_config.conf_uid,
-                history_uid=member_context.history_uid,
-                role="ai",
-                content=full_response,
-                name=context.character_config.character_name,
-                avatar=context.character_config.avatar,
-            )
-        else:
+        if skip_history:
             logger.debug("Skipping storing AI response to history (proactive speak)")
+        else:
+            # One stable msg_id for this member turn across every member
+            # history it is copied into, and a canonical ai-final per
+            # member whose row actually persisted — the same contract the
+            # single-conversation path already honours. Previously the row
+            # had no msg_id (retries duplicated it) and no ai-final was
+            # ever emitted, so group bubbles never reconciled.
+            msg_id = (
+                str((metadata or {}).get("msg_id") or "").strip()
+                or uuid.uuid4().hex
+            )
+            request_id = (
+                str((metadata or {}).get("latency_request_id") or "").strip()
+                or uuid.uuid4().hex
+            )
+            for member_uid in group_members:
+                member_context = client_contexts[member_uid]
+                stored = store_message(
+                    conf_uid=member_context.character_config.conf_uid,
+                    history_uid=member_context.history_uid,
+                    role="ai",
+                    content=full_response,
+                    name=context.character_config.character_name,
+                    avatar=context.character_config.avatar,
+                    msg_id=msg_id,
+                )
+                if not stored:
+                    logger.error(
+                        "GROUP_HISTORY_PERSIST_FAILED member={} msg_id={} "
+                        "(ai-final suppressed for this member)",
+                        member_uid,
+                        msg_id,
+                    )
+                    continue
+                member_connection = client_connections.get(member_uid)
+                if member_connection is not None:
+                    await send_canonical_final(
+                        member_connection.send_text,
+                        history_uid=member_context.history_uid,
+                        request_id=request_id,
+                        text=full_response,
+                        msg_id=msg_id,
+                    )
 
         # Attachment capture runs after this member's response is persisted,
         # never blocking it: one batched describe call + validated store,

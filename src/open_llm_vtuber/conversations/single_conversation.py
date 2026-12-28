@@ -296,6 +296,12 @@ async def process_single_conversation(
     # request_id stays per-attempt, msg_id identifies the logical message:
     # the persisted row and every frame of the turn carry this same value.
     msg_id = str((metadata or {}).get("msg_id") or "").strip() or uuid.uuid4().hex
+    # Tag the owning task so an interrupt handler can tell whether this
+    # turn already persisted its provisional row under this msg_id (and
+    # therefore must not append a second ai row for the heard prefix).
+    _owning_task = asyncio.current_task()
+    if _owning_task is not None:
+        _owning_task._olv_msg_id = msg_id
     request_id = (metadata or {}).get("latency_request_id") or uuid.uuid4().hex
     llm = getattr(context.agent_engine, "_llm", None)
     base_url = str(getattr(llm, "base_url", ""))

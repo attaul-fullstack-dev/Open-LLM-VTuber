@@ -81,13 +81,113 @@ _STOPWORDS = frozenset(
     "yang gw saya foto gambar image picture photo".split()
 )
 
-_attachment_locks: Dict[str, threading.RLock] = {}
+try:  # POSIX advisory locks; Windows falls back to in-process only.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows-only fallback
+    fcntl = None  # type: ignore[assignment]
+
+
+class _CrossProcessAttachmentLock:
+    """Re-entrant store lock: in-process RLock + advisory OS file lock.
+
+    Append/delete/clear are read-modify-write transactions; without holding
+    one lock across the whole transaction, two concurrent writers load the
+    same snapshot and the later save silently drops the earlier writer's
+    record (lost update). Mirrors character_state's lock: ``flock`` on a
+    dedicated ``<store>.lock`` file serialises across processes sharing the
+    data directory, re-entrant by depth so the transaction helpers may call
+    ``save_attachment_memories`` (which re-enters) without deadlocking.
+    """
+
+    def __init__(self, filepath: str):
+        self._lock_path = f"{filepath}.lock"
+        self._thread_lock = threading.RLock()
+        self._depth = 0
+        self._fd = None
+
+    def __enter__(self):
+        self._thread_lock.acquire()
+        try:
+            if self._depth == 0:
+                self._fd = self._open_lock_file()
+            self._depth += 1
+            return self
+        except BaseException:
+            self._thread_lock.release()
+            raise
+
+    def _open_lock_file(self):
+        try:
+            os.makedirs(os.path.dirname(self._lock_path) or ".", exist_ok=True)
+            descriptor = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as error:
+            logger.warning(
+                "Cross-process attachment lock unavailable: type={}",
+                type(error).__name__,
+            )
+            return None
+        if fcntl is not None:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            except OSError as error:  # pragma: no cover - unusual OS failure
+                logger.warning(
+                    "Cross-process attachment lock not acquired: type={}",
+                    type(error).__name__,
+                )
+        return descriptor
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            self._depth -= 1
+            if self._depth == 0 and self._fd is not None:
+                descriptor = self._fd
+                self._fd = None
+                try:
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(descriptor, fcntl.LOCK_UN)
+                        except OSError:  # pragma: no cover
+                            pass
+                finally:
+                    try:
+                        os.close(descriptor)
+                    except OSError:  # pragma: no cover
+                        pass
+        finally:
+            self._thread_lock.release()
+        return False
+
+
+_attachment_locks: Dict[str, _CrossProcessAttachmentLock] = {}
 _attachment_locks_guard = threading.Lock()
 
 
-def _get_attachment_lock(filepath: str) -> threading.RLock:
+def _get_attachment_lock(filepath: str) -> _CrossProcessAttachmentLock:
+    key = os.path.abspath(filepath)
     with _attachment_locks_guard:
-        return _attachment_locks.setdefault(filepath, threading.RLock())
+        return _attachment_locks.setdefault(key, _CrossProcessAttachmentLock(key))
+
+
+# Shared selection-cache invalidation: every agent instance caches its
+# per-turn attachment selection privately, so a purge/delete/clear issued
+# through one client used to leave another client's cached (deleted)
+# summaries injectable into its next prompt. Writers bump a per-character
+# generation counter; selection caches record the generation they were
+# built under and are dropped when it moves.
+_attachment_generations: Dict[str, int] = {}
+_attachment_generations_guard = threading.Lock()
+
+
+def attachment_selection_generation(conf_uid: str) -> int:
+    """Current invalidation generation for one character's store."""
+    with _attachment_generations_guard:
+        return _attachment_generations.get(str(conf_uid or ""), 0)
+
+
+def _bump_attachment_generation(conf_uid: str) -> None:
+    with _attachment_generations_guard:
+        key = str(conf_uid or "")
+        _attachment_generations[key] = _attachment_generations.get(key, 0) + 1
 
 
 def get_attachment_path(conf_uid: str) -> str:
@@ -106,10 +206,40 @@ def _write_attachment_atomic(filepath: str, records: list) -> None:
     try:
         with open(temporary_path, "w", encoding="utf-8") as file:
             json.dump(records, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temporary_path, filepath)
+        # Best-effort directory fsync so the rename itself is durable.
+        try:
+            descriptor = os.open(
+                os.path.dirname(os.path.abspath(filepath)), os.O_RDONLY
+            )
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError:
+            pass
     finally:
         if os.path.exists(temporary_path):
             os.remove(temporary_path)
+
+
+def _existing_attachment_store_is_corrupt(filepath: str) -> bool:
+    """True when the store exists but is unparseable / not a record list.
+
+    Reads stay fail-soft (corrupt -> []), but writers must fail closed:
+    appending to the empty snapshot and saving would overwrite the only
+    copy of the previous records. Preserve the corrupt bytes instead.
+    """
+    if not os.path.exists(filepath):
+        return False
+    try:
+        with open(filepath, "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except Exception:
+        return True
+    return not isinstance(data, list)
 
 
 def content_hash_for(data: Any) -> str:
@@ -204,7 +334,12 @@ def load_attachment_memories(conf_uid: str) -> List[Dict[str, Any]]:
 
 
 def save_attachment_memories(conf_uid: str, records: List[Dict[str, Any]]) -> bool:
-    """Atomically persist attachment records; returns success."""
+    """Atomically persist attachment records; returns success.
+
+    Fail-closed on a corrupt existing store (see
+    ``_existing_attachment_store_is_corrupt``): never overwrite bytes that
+    may still be recoverable with a snapshot derived from an empty load.
+    """
     try:
         filepath = get_attachment_path(conf_uid)
     except ValueError:
@@ -212,6 +347,12 @@ def save_attachment_memories(conf_uid: str, records: List[Dict[str, Any]]) -> bo
     try:
         lock = _get_attachment_lock(filepath)
         with lock:
+            if _existing_attachment_store_is_corrupt(filepath):
+                logger.error(
+                    "Refusing to overwrite corrupt attachment store; "
+                    "existing bytes preserved for recovery"
+                )
+                return False
             _write_attachment_atomic(filepath, list(records))
         return True
     except Exception as error:
@@ -228,9 +369,14 @@ def append_attachment_memory(
     """Validate, dedupe by content hash, append with created_at, cap size.
 
     A processed record whose bytes were already remembered returns None
-    (duplicate). A new record whose bytes match an older FAILED record
-    replaces it, so a retry that finally reads the image upgrades the
-    honest "never read" entry instead of duplicating it.
+    (duplicate); the stored record's ``session_uid`` is moved to the new
+    session first, so deleting the OLD conversation cannot cascade away a
+    memory the live session just re-shared. A new record whose bytes match
+    an older FAILED record replaces it, so a retry that finally reads the
+    image upgrades the honest "never read" entry instead of duplicating it.
+
+    The whole load-modify-save runs under the store lock: concurrent
+    appends must not load the same snapshot and drop each other.
     """
     if not isinstance(record, dict):
         return None
@@ -251,86 +397,149 @@ def append_attachment_memory(
     mime_type = str(record.get("mime_type", "") or "")
     if not mime_type.startswith("image/"):
         return None
-    records = load_attachment_memories(conf_uid)
-    for existing in records:
-        if existing.get("content_hash") != content_hash:
-            continue
-        if existing.get("status") == ATTACHMENT_STATUS_PROCESSED:
-            return None
-        # Upgrade path: drop the older failed entry for the same bytes.
-        records = [item for item in records if item.get("content_hash") != content_hash]
-        break
-    now = utcnow().isoformat(timespec="seconds")
-    filename = record.get("filename")
-    filename = str(filename).strip() if filename is not None else None
-    if filename == "":
-        filename = None
-    stored = {
-        "id": str(record.get("id", "") or uuid.uuid4().hex),
-        "filename": filename,
-        "mime_type": mime_type,
-        "source": source,
-        "content_hash": content_hash,
-        "received_at": str(record.get("received_at", "") or now),
-        "session_uid": str(record.get("session_uid", "") or ""),
-        "request_id": str(record.get("request_id", "") or ""),
-        "status": status,
-        "summary": summary[:ATTACHMENT_SUMMARY_MAX_CHARS],
-        "summary_model": str(record.get("summary_model", "") or ""),
-        "created_at": now,
-        "tz": record.get("tz"),
-    }
-    records.append(stored)
-    if len(records) > ATTACHMENT_MAX_RECORDS:
-        records.sort(key=lambda item: str(item.get("created_at", "")))
-        records = records[-ATTACHMENT_MAX_RECORDS:]
-    if not save_attachment_memories(conf_uid, records):
+    try:
+        filepath = get_attachment_path(conf_uid)
+    except ValueError:
         return None
-    return stored
+    with _get_attachment_lock(filepath):
+        if _existing_attachment_store_is_corrupt(filepath):
+            logger.error(
+                "Attachment append refused: existing store is corrupt; "
+                "bytes preserved for recovery"
+            )
+            return None
+        records = load_attachment_memories(conf_uid)
+        for existing in records:
+            if existing.get("content_hash") != content_hash:
+                continue
+            if existing.get("status") == ATTACHMENT_STATUS_PROCESSED:
+                new_session = str(record.get("session_uid", "") or "")
+                if new_session and any(
+                    item.get("content_hash") == content_hash
+                    and item.get("status") == ATTACHMENT_STATUS_PROCESSED
+                    and str(item.get("session_uid", "") or "") != new_session
+                    for item in records
+                ):
+                    for item in records:
+                        if (
+                            item.get("content_hash") == content_hash
+                            and item.get("status") == ATTACHMENT_STATUS_PROCESSED
+                        ):
+                            item["session_uid"] = new_session
+                    if not save_attachment_memories(conf_uid, records):
+                        logger.warning(
+                            "Duplicate attachment session refresh not persisted"
+                        )
+                return None
+            # Upgrade path: drop the older failed entry for the same bytes.
+            records = [
+                item for item in records if item.get("content_hash") != content_hash
+            ]
+            break
+        now = utcnow().isoformat(timespec="seconds")
+        filename = record.get("filename")
+        filename = str(filename).strip() if filename is not None else None
+        if filename == "":
+            filename = None
+        stored = {
+            "id": str(record.get("id", "") or uuid.uuid4().hex),
+            "filename": filename,
+            "mime_type": mime_type,
+            "source": source,
+            "content_hash": content_hash,
+            "received_at": str(record.get("received_at", "") or now),
+            "session_uid": str(record.get("session_uid", "") or ""),
+            "request_id": str(record.get("request_id", "") or ""),
+            "status": status,
+            "summary": summary[:ATTACHMENT_SUMMARY_MAX_CHARS],
+            "summary_model": str(record.get("summary_model", "") or ""),
+            "created_at": now,
+            "tz": record.get("tz"),
+        }
+        records.append(stored)
+        if len(records) > ATTACHMENT_MAX_RECORDS:
+            records.sort(key=lambda item: str(item.get("created_at", "")))
+            records = records[-ATTACHMENT_MAX_RECORDS:]
+        if not save_attachment_memories(conf_uid, records):
+            return None
+        return stored
 
 
 def delete_attachment_memory(conf_uid: str, record_id: str) -> bool:
     """Delete one attachment record by id; True when a record was removed."""
     if not record_id:
         return False
-    records = load_attachment_memories(conf_uid)
-    kept = [item for item in records if str(item.get("id", "")) != str(record_id)]
-    if len(kept) == len(records):
+    try:
+        filepath = get_attachment_path(conf_uid)
+    except ValueError:
         return False
-    return save_attachment_memories(conf_uid, kept)
+    with _get_attachment_lock(filepath):
+        if _existing_attachment_store_is_corrupt(filepath):
+            return False
+        records = load_attachment_memories(conf_uid)
+        kept = [item for item in records if str(item.get("id", "")) != str(record_id)]
+        if len(kept) == len(records):
+            return False
+        if not save_attachment_memories(conf_uid, kept):
+            return False
+    _bump_attachment_generation(conf_uid)
+    return True
 
 
 def clear_attachment_memories(conf_uid: str) -> int:
     """Delete all attachment records; returns the removed count.
 
     Returns 0 when nothing was stored, and -1 when the wipe could not be
-    persisted (so callers never present a failed wipe as a success).
+    persisted (including a corrupt existing store, which loads as empty
+    but must never be reported as a successful wipe).
     """
-    records = load_attachment_memories(conf_uid)
-    if not records:
-        return 0
-    if not save_attachment_memories(conf_uid, []):
+    try:
+        filepath = get_attachment_path(conf_uid)
+    except ValueError:
         return -1
-    return len(records)
+    with _get_attachment_lock(filepath):
+        if _existing_attachment_store_is_corrupt(filepath):
+            return -1
+        records = load_attachment_memories(conf_uid)
+        if not records:
+            return 0
+        if not save_attachment_memories(conf_uid, []):
+            return -1
+        removed = len(records)
+    _bump_attachment_generation(conf_uid)
+    return removed
 
 
 def delete_attachment_memories_for_session(conf_uid: str, session_uid: str) -> int:
     """Delete records referencing one conversation; returns removed count.
 
     Used as a cascade when a chat history is deleted: an attachment memory
-    points at its source conversation, so it must not outlive it.
+    points at its source conversation, so it must not outlive it. Returns
+    -1 when records matched (or the store is corrupt) but the deletion
+    could not be persisted, so callers never report a failed cascade as
+    "nothing to remove".
     """
     if not session_uid:
         return 0
-    records = load_attachment_memories(conf_uid)
-    kept = [
-        item for item in records if str(item.get("session_uid", "")) != str(session_uid)
-    ]
-    removed = len(records) - len(kept)
-    if removed == 0:
-        return 0
-    if not save_attachment_memories(conf_uid, kept):
-        return 0
+    try:
+        filepath = get_attachment_path(conf_uid)
+    except ValueError:
+        return -1
+    with _get_attachment_lock(filepath):
+        if _existing_attachment_store_is_corrupt(filepath):
+            return -1
+        records = load_attachment_memories(conf_uid)
+        kept = [
+            item
+            for item in records
+            if str(item.get("session_uid", "")) != str(session_uid)
+        ]
+        removed = len(records) - len(kept)
+        if removed == 0:
+            return 0
+        if not save_attachment_memories(conf_uid, kept):
+            return -1
+    _bump_attachment_generation(conf_uid)
     return removed
 
 
@@ -636,22 +845,38 @@ def parse_attachment_summary(
         return [], "invalid_json"
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return [], "invalid_schema"
-    parsed: List[Dict[str, Any]] = []
-    for position in range(max(count, 0)):
-        entry = data["items"][position] if position < len(data["items"]) else None
+    # Map by each entry's own ``index`` field, not by array position: a
+    # model that returns entries out of order must not attach one image's
+    # summary to another image. An entry whose index is missing/invalid
+    # falls back to its array position; an out-of-range index or a second
+    # entry for an already-filled slot is dropped (never guessed).
+    total = max(count, 0)
+    slots: List[Optional[Dict[str, Any]]] = [None] * total
+    for position, entry in enumerate(data["items"]):
         if not isinstance(entry, dict):
-            parsed.append({"index": position, "visible": False, "summary": None})
             continue
-        try:
-            index = int(entry.get("index", position))
-        except (TypeError, ValueError):
+        raw_index = entry.get("index", position)
+        if isinstance(raw_index, bool):
             index = position
+        else:
+            try:
+                index = int(raw_index)
+            except (TypeError, ValueError):
+                index = position
+        if index < 0 or index >= total or slots[index] is not None:
+            continue
         visible = entry.get("visible") is True
         summary = " ".join(str(entry.get("summary", "") or "").split()).strip()
         if visible and summary:
-            parsed.append({"index": index, "visible": True, "summary": summary})
+            slots[index] = {"index": index, "visible": True, "summary": summary}
         else:
-            parsed.append({"index": index, "visible": False, "summary": None})
+            slots[index] = {"index": index, "visible": False, "summary": None}
+    parsed = [
+        slot
+        if slot is not None
+        else {"index": position, "visible": False, "summary": None}
+        for position, slot in enumerate(slots)
+    ]
     return parsed, None
 
 
@@ -739,9 +964,22 @@ async def describe_and_store_attachments(
                 request_dt,
                 tz,
             )
+        # Key summaries by their declared index so an out-of-order model
+        # response can never store one image's summary on another image.
+        by_index: Dict[int, Dict[str, Any]] = {}
+        for entry in parsed:
+            raw_index = entry.get("index") if isinstance(entry, dict) else None
+            if isinstance(raw_index, bool):
+                continue
+            try:
+                index = int(raw_index)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            if 0 <= index < len(valid_items) and index not in by_index:
+                by_index[index] = entry
         stored: List[Dict[str, Any]] = []
         for position, item in enumerate(valid_items):
-            entry = parsed[position] if position < len(parsed) else None
+            entry = by_index.get(position)
             visible = bool(entry and entry.get("visible"))
             summary = str((entry or {}).get("summary", "") or "").strip()
             record = _new_record(

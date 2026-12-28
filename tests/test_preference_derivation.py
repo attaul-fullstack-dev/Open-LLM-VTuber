@@ -212,5 +212,47 @@ class ComposerIntegrationTest(unittest.TestCase):
         self.assertIn("Emerging preference: reading (evidence: 3).", block)
 
 
+class WeakEvidenceGuardTest(unittest.TestCase):
+    """Recovery R-10: substring false positives must not become evidence."""
+
+    def test_english_false_friends_are_not_evidence(self):
+        out = derive_activity_preferences(
+            [],
+            [
+                mem("that was great, create more", "2026-09-27T08:00:00+00:00"),
+                mem("the display already shows the domain", "2026-09-28T08:00:00+00:00"),
+                mem("great display, already done", "2026-09-29T08:00:00+00:00"),
+            ],
+            tz=JKT,
+        )
+        self.assertEqual(out, [])
+
+    def test_indonesian_affixed_forms_still_match(self):
+        out = derive_activity_preferences(
+            [],
+            [
+                mem("lagi bermain game", "2026-09-27T08:00:00+00:00"),
+                mem("mainan baru seru", "2026-09-28T08:00:00+00:00"),
+                mem("bermain lagi malam ini", "2026-09-29T08:00:00+00:00"),
+            ],
+            tz=JKT,
+        )
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].activity, "playing")
+        self.assertTrue(out[0].established)
+
+    def test_negated_and_roleplay_mentions_are_not_evidence(self):
+        out = derive_activity_preferences(
+            [],
+            [
+                mem("nggak mau makan sekarang", "2026-09-27T08:00:00+00:00"),
+                mem("tidak jadi tidur siang", "2026-09-28T08:00:00+00:00"),
+                mem("*makan bakso dengan lahap*", "2026-09-29T08:00:00+00:00"),
+            ],
+            tz=JKT,
+        )
+        self.assertEqual(out, [])
+
+
 if __name__ == "__main__":
     unittest.main()
